@@ -312,7 +312,7 @@ public:
         return batch_->run(il, pos0, n_tokens, x, out, stream, err);
     }
 
-    bool open_batch(int max_tokens, std::string& err) override {
+    bool open_batch(int max_tokens, std::string& err, void* scratch) override {
         core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
         batch_.reset();
         AttnCaches c;
@@ -325,7 +325,7 @@ public:
         c.freq[0] = freq_[0];
         c.freq[1] = freq_[1];
         c.rope = rope_;
-        batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
+        batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err, scratch);
         return batch_ != nullptr;
     }
     void close_batch() override {
@@ -657,7 +657,9 @@ public:
             return false;
         }
         auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
-        const prefillp::Dims d = m_.prompt_dims();
+        prefillp::Dims d = m_.prompt_dims();
+        // The tier leaves the full attention workspace beside its homes; a prompt spends any overlap on a larger chunk.
+        d.attn_scratch_bytes = 0;
         core::ExpertTier::Reserve r;
         // the caches of a full context grow into the reserve beside the copies; a prompt borrows the copies; a card of a
         // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone

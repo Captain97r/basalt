@@ -56,8 +56,9 @@ public:
         return false;
     }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
-    /// released with its other workspaces so the expert tier plans for them.
-    virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
+    /// released with its other workspaces so the expert tier plans for them. The optional caller-owned buffer
+    /// holds attn_batch_scratch_bytes() and remains allocated until close_batch().
+    virtual bool open_batch(int, std::string&, void* = nullptr) { return true; }
     virtual void close_batch() {}
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }

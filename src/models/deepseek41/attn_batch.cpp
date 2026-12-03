@@ -41,6 +41,7 @@ constexpr int kSub = 1024;   // tokens per dense sub-chunk
 constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
 constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
 constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
+constexpr size_t kHeadBytes = (size_t) kSub * kAttnHeads * kAttnHeadDim * sizeof(float);
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
@@ -55,7 +56,7 @@ Sizes sizes(CacheFormat f) {
                      mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
     z.kvraw = S * kLatent * 4;
     z.qr = S * kAttnQRank * 4;
-    z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
+    z.q = z.attn = kHeadBytes;
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
     z.ident = S * 4;
     z.stage = (size_t) kStageSlots * win_row_bytes(f);
@@ -83,13 +84,19 @@ public:
             if (f.host) cudaFreeHost(f.host);
     }
 
-    bool init(std::string& err) {
+    bool init(std::string& err, void* scratch) {
         namespace mmq = basalt::prefill::mmq;
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
-                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
+        if (scratch) {
+            q_ = static_cast<float*>(scratch);
+            attn_ = q_ + z.q / sizeof(float);
+            iws_ = attn_ + z.attn / sizeof(float);
+        }
+        bool ok = (scratch || (alloc(&q_, z.q) && alloc(&attn_, z.attn) && alloc(&iws_, z.iws))) &&
+                  alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) &&
+                  alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
+                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
@@ -417,11 +424,12 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format) {
 }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
+uint64_t attn_batch_scratch_bytes() { return 2 * kHeadBytes + kIndexBudget; }
 
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
-                                           std::string& err) {
+                                           std::string& err, void* scratch) {
     auto p = std::make_unique<Impl>(model, caches, max_tokens, max_positions);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(err, scratch)) return nullptr;
     return p;
 }
 

@@ -84,7 +84,8 @@ modes it runs.
 
 ## Long prompts
 
-- Chunks are 16,384 tokens, halved down to 256 to fit memory.
+- Prompt chunks can hold up to 16,384 tokens. The engine reduces capacity in steps of 1,024 down to 8,192
+  and then halves it down to 256 as needed to fit the available GPU memory.
 - A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
   order; if the card can no longer hold them, that is an error, not a smaller tier.

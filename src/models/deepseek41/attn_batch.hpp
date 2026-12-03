@@ -38,8 +38,10 @@ public:
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and
 /// released with the others, and counted with them (attn_batch_fixed_bytes + attn_batch_token_bytes per token).
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
-                                           std::string& err);
+                                           std::string& err, void* scratch = nullptr);
 uint64_t attn_batch_fixed_bytes(CacheFormat format);
+/// Optional caller-owned device memory valid through the batch lifetime, touched only by run() on its layer stream.
+uint64_t attn_batch_scratch_bytes();
 uint64_t attn_batch_token_bytes();
 
 }  // namespace basalt::models::deepseek41

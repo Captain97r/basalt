@@ -8,6 +8,7 @@
 // the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
 // matvec over columns of up to eight tokens.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
@@ -28,11 +29,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <cstdio>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -44,6 +47,89 @@ constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
+
+// File reads go directly to the launch's pinned slots. The CUDA-owning thread can start a slot's DMA
+// as soon as its bytes arrive, while the other readers continue filling different slots.
+class StageReads {
+public:
+    struct Job {
+        uint64_t offset;
+        uint8_t* host;
+        int slot;
+    };
+
+    ~StageReads() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        work_.notify_all();
+        for (auto& reader : readers_) reader.join();
+    }
+
+    template <class Copy>
+    bool run(int fd, uint64_t bytes, const Job* jobs, int count, Copy copy) {
+        if (count > 1) {
+            try {
+                while ((int) readers_.size() < std::min(count, kReadThreads))
+                    readers_.emplace_back([this] { read_loop(); });
+            } catch (const std::system_error&) {
+                // Use the readers already started, or read on the calling thread.
+            }
+        }
+        if (count == 1 || readers_.empty()) {
+            for (int i = 0; i < count; ++i) {
+                if (!platform::pread_all(fd, jobs[i].host, bytes, jobs[i].offset)) return false;
+                copy(jobs[i]);
+            }
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            fd_ = fd;
+            bytes_ = bytes;
+            jobs_ = jobs;
+            count_ = count;
+            next_ = ready_ = 0;
+        }
+        work_.notify_all();
+        bool ok = true;
+        for (int i = 0; i < count; ++i) {
+            std::unique_lock<std::mutex> lock(mu_);
+            completion_.wait(lock, [&] { return i < ready_; });
+            const int index = completed_[i];
+            lock.unlock();
+            if (index >= 0) copy(jobs[index]);
+            else ok = false;
+        }
+        return ok;
+    }
+
+private:
+    void read_loop() {
+        std::unique_lock<std::mutex> lock(mu_);
+        for (;;) {
+            work_.wait(lock, [&] { return stop_ || next_ < count_; });
+            if (stop_) return;
+            const int i = next_++;
+            lock.unlock();
+            const bool ok = platform::pread_all(fd_, jobs_[i].host, bytes_, jobs_[i].offset);
+            lock.lock();
+            completed_[ready_++] = ok ? i : -1;
+            completion_.notify_one();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable work_, completion_;
+    std::vector<std::thread> readers_;
+    const Job* jobs_ = nullptr;    // valid until every read of the batch has published its completion
+    int fd_ = -1;
+    uint64_t bytes_ = 0;
+    int count_ = 0, next_ = 0, ready_ = 0;
+    std::array<int, kStageExperts> completed_;
+    bool stop_ = false;
+};
 
 // The scale tails of a launch's experts (NVFP4 only), either via per-expert device pointers or strided staging blobs.
 basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el, const void* const* w_ptrs,
@@ -87,10 +173,6 @@ public:
             if (b.copied) cudaEventDestroy(b.copied);
             if (b.done) cudaEventDestroy(b.done);
         }
-        for (Stage& b : dstage_) {
-            if (b.copied) cudaEventDestroy(b.copied);
-            if (b.done) cudaEventDestroy(b.done);
-        }
         for (int i = 0; i < 2; ++i)
             if (h_done_[i]) cudaEventDestroy(h_done_[i]);
         if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
@@ -101,7 +183,7 @@ public:
         for (void* p : pinned_) cudaFreeHost(p);
     }
 
-    bool init(std::string& err) {
+    bool init(float*& residual_rows, std::string& err) {
         core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
         for (const ExpertLayer& e : m_.pack().experts)
@@ -127,8 +209,11 @@ public:
                   dev(xq2_, mmq::q8_bytes((int64_t) R, g_.n_ff_exp)) &&
                   dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd));
         ok = ok && dev(gu_, R * 2 * ff * 4);
-        ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
-             dev(bnd_all_, bnd_cap * 4);
+        const prefillp::Dims dims = m_.prompt_dims();
+        const size_t residual_bytes = (size_t) cap_ * prefillp::residual_lanes(g_.n_used) * n * sizeof(float) +
+                                      dims.attn_scratch_bytes - prefillp::shared_attn_bytes(dims, cap_);
+        ok = ok && dev(ident_, E * 4) && dev(residual_rows, residual_bytes) && dev(map_, E * 4) &&
+             dev(sbnd_, 8 * 4) && dev(bnd_all_, bnd_cap * 4);
         ok = ok && pin(h_ids_, E * 4);
         for (int i = 0; i < 2; ++i) {
             ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
@@ -207,7 +292,7 @@ public:
                 ahead_ = start_ahead();
                 if (ahead_) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                    const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                    const int64_t target = std::min<int64_t>(ahead_slots_, (int64_t) run_layers_ * G);
                     std::string ignored;
                     while (issued_ < target) {
                         if (!issue_next(ignored)) break;
@@ -217,9 +302,10 @@ public:
         }
     }
 
-    bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
-                std::string& err) override {
+    bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, float* expert_rows,
+                void* stream, std::string& err) override {
         core::OnDevice here(device_);
+        rows_ = expert_rows;
         namespace mmq = basalt::prefill::mmq;
         const int K = g_.n_used;
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -287,7 +373,8 @@ public:
             Stage& B = stage_[launch_++ & 1];
             cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
             cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer
-            std::vector<int> from_file;
+            std::array<StageReads::Job, kStageExperts> file_jobs;
+            int file_count = 0;
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
@@ -305,33 +392,25 @@ public:
                     B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + L.down_off;
                 } else {
-                    from_file.push_back(q);
+                    const uint64_t offset = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+                    file_jobs[file_count++] = {offset, B.host + slot_ * (size_t) q, q};
                     B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + L.down_off;
                 }
             }
-            if (!from_file.empty()) {
-                std::atomic<bool> read_ok{true};
-                std::atomic<size_t> next{0};
-                auto worker = [&] {
-                    for (size_t i; (i = next.fetch_add(1)) < from_file.size();) {
-                        const int q = from_file[i];
-                        const int e = used[b0 + (size_t) q];
-                        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
-                    }
-                };
-                std::vector<std::thread> th;
-                for (int i = 1; i < std::min<int>(kReadThreads, (int) from_file.size()); ++i) th.emplace_back(worker);
-                worker();
-                for (std::thread& t : th) t.join();
-                if (!read_ok) {
-                    err = "deepseek41: short read of an expert blob";
+            if (file_count) {
+                cudaError_t copied = cudaSuccess;
+                const bool read_ok = stage_reads_.run(m_.experts_fd(), L.bytes, file_jobs.data(), file_count,
+                    [&](const StageReads::Job& job) {
+                        if (copied == cudaSuccess)
+                            copied = cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) job.slot, job.host,
+                                                     L.bytes, cudaMemcpyHostToDevice, copy_);
+                    });
+                if (!read_ok || copied != cudaSuccess) {
+                    cudaStreamSynchronize(copy_);   // a completed slot may already be in flight
+                    err = !read_ok ? "deepseek41: short read of an expert blob" : cudaGetErrorString(copied);
                     return false;
                 }
-                for (int q : from_file)
-                    cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) q, B.host + slot_ * (size_t) q, L.bytes,
-                                    cudaMemcpyHostToDevice, copy_);
             }
             if (zero_copy) {
                 cudaMemcpyAsync(B.w_gu, B.h_w_gu, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, copy_);
@@ -773,16 +852,37 @@ private:
         if (ahead_ready_) return true;
         const size_t E = (size_t) cap_ * g_.n_used;
         if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-        for (Stage& b : dstage_) {
-            if ((!b.blobs && !dev(b.blobs, slot_ * kStageExperts)) ||
-                (!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
-                (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
-                (!b.h_w_gu && !pin(b.h_w_gu, kStageExperts * sizeof(void*))) ||
-                (!b.h_w_dn && !pin(b.h_w_dn, kStageExperts * sizeof(void*))) ||
-                (!b.copied && cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess) ||
-                (!b.done && cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess))
-                return false;
+        uint64_t floor = prefillp::kMargin;
+        for (int c = 0; c < m_.cards(); ++c)
+            if (const auto& t = m_.shared_tier(c).tier) floor = std::max(floor, t->free_floor());
+        const size_t blobs_bytes = slot_ * kStageExperts;
+        const size_t table_bytes = kStageExperts * sizeof(void*);
+        // The extra device stages are optional. Count a stage only after its allocation leaves the reserve free.
+        for (; ahead_slots_ < prefillp::kAheadSlots; ++ahead_slots_) {
+            size_t free_b = 0, total = 0;
+            if (core::gpu_mem_info(&free_b, &total) != cudaSuccess || free_b <= floor ||
+                free_b - floor < blobs_bytes + 2 * table_bytes) break;
+            Stage& b = stage_[ahead_slots_];
+            void* storage = nullptr;
+            if (!pin(b.h_w_gu, 2 * table_bytes) ||
+                cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) != cudaSuccess ||
+                cudaMalloc(&storage, blobs_bytes + 2 * table_bytes) != cudaSuccess) {
+                if (cudaPeekAtLastError() == cudaErrorMemoryAllocation) cudaGetLastError();
+                break;
+            }
+            if (core::gpu_mem_info(&free_b, &total) != cudaSuccess || free_b < floor) {
+                cudaFree(storage);
+                break;
+            }
+            dev_.push_back(storage);
+            b.blobs = static_cast<uint8_t*>(storage);
+            b.h_w_dn = b.h_w_gu + kStageExperts;
+            b.w_gu = reinterpret_cast<const void**>(b.blobs + blobs_bytes);
+            b.w_dn = b.w_gu + kStageExperts;
         }
+        basalt::log::info("basalt deepseek41", "device %d: %d expert staging groups for a prefill chunk of %d",
+                          device_, ahead_slots_, cap_);
         ahead_ready_ = true;
         return true;
     }
@@ -793,7 +893,7 @@ private:
         namespace mmq = basalt::prefill::mmq;
         const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
         const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
-        Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
+        Stage& D = stage_[issued_ % ahead_slots_];
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
         const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
@@ -920,7 +1020,7 @@ private:
         for (int g = 0; g < G; ++g) {
             while (issued_ <= consumed_)
                 if (!issue_next(err)) return false;
-            Stage& D = dstage_[consumed_ % prefillp::kAheadSlots];
+            Stage& D = stage_[consumed_ % ahead_slots_];
             const int e0 = g * kStageExperts, e1 = std::min(NE, e0 + kStageExperts);
             cudaStreamWaitEvent(st, D.copied, 0);
             // sub-ranges of experts of at most max_rows_ rows (one range unless the routing is very skewed); an expert
@@ -990,7 +1090,7 @@ private:
             }
             cudaEventRecord(D.done, st);
             ++consumed_;
-            while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+            while (issued_ < std::min<int64_t>(consumed_ + ahead_slots_, (int64_t) run_layers_ * G))
                 if (!issue_next(err)) return false;
         }
         if (!peer.empty() && !tier_->share_for(il - tier_lo_)->join(st, err)) return false;
@@ -1089,6 +1189,7 @@ private:
         return true;
     }
 
+    StageReads stage_reads_;
     const DsModel& m_;
     const Geometry& g_;
     LayerOps& ops_;
@@ -1101,7 +1202,10 @@ private:
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
     };
-    Stage stage_[2];
+    // Both paths stage the same expert blobs and use copied/done for ownership. Ordinary routing
+    // alternates the first two slots. Read-ahead fills the remaining slots on first use.
+    Stage stage_[prefillp::kAheadSlots];
+    int ahead_slots_ = 2;
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
@@ -1111,7 +1215,6 @@ private:
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;
-    Stage dstage_[prefillp::kAheadSlots];
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
     // read-ahead of the experts that only the file has
     std::thread pf_th_;
@@ -1145,11 +1248,11 @@ private:
 
 }  // namespace
 
-std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
-                                             int card) {
+std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, float*& residual_rows,
+                                             std::string& err, int card) {
     core::OnDevice here(model.card_device(card));   // the launch context binds to the card that runs the products
     auto p = std::make_unique<Impl>(model, ops, max_tokens, card);
-    if (!p->init(err)) return nullptr;
+    if (!p->init(residual_rows, err)) return nullptr;
     return p;
 }
 

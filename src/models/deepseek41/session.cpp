@@ -1011,7 +1011,7 @@ private:
             err = "deepseek41: " + fit.error;
             return false;
         }
-        for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = prefillp::smaller_chunk(cap)) {
             std::string e;
             LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
             void* sts[2] = {stream_on(0), stream_on(head_)};

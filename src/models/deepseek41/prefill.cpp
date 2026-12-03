@@ -114,10 +114,10 @@ public:
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
-            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
+            cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, cd.x, err, nc_ > 1 ? c : 0);
             if (!cd.ffn) return false;
             if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-            cd.batch_open = op_[c]->open_batch(cap_, err);
+            cd.batch_open = op_[c]->open_batch(cap_, err, cd.x + C * kHcMult * n);
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
@@ -126,18 +126,22 @@ public:
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            bool ok = buf(cd.x, C * 4 * n) && buf(cd.x2, C * 4 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
-                      buf(cd.attn, C * n) && buf(cd.moe, C * n) && buf(cd.sh, C * n) && buf(cd.sum, C * n) &&
+            bool ok = buf(cd.kv_dev, C * 5 * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
                       buf(cd.hc_ws, hc_mixes_workspace_floats(cap_)) && buf(cd.rlogits, C * (size_t) g_.n_expert) &&
                       buf(cd.rw, C * 8) && buf(cd.ids, C * 8) &&
-                      buf(cd.kv_dev, C * 5 * n) && buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
+                      buf(cd.q8, q8) && buf(cd.rows_all, C * (cols ? cols : 1));
             if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||
                 cudaEventCreate(&cd.stage_ready) != cudaSuccess || cudaEventCreate(&cd.stage_free) != cudaSuccess) {
                 err = ok ? "cannot create the Engram staging stream" : "out of device memory for the prefill buffers";
                 return false;
             }
+            // Engram consumes its projection on the layer stream before attention starts. The stage stream
+            // only fills rows_all. Reuse the projection's first four lanes for the post-attention residual.
+            // The fifth holds, in order, the pre-norm row, attention output, FFN pre-norm row, shared expert output and FFN sum.
+            cd.x2 = cd.kv_dev;
+            cd.cur = cd.attn = cd.kv_dev + C * 4 * n;
             // the host slots and rows_all start out free
             cudaEventRecord(cd.stage_host[0], cd.stage_st);
             cudaEventRecord(cd.stage_host[1], cd.stage_st);
@@ -230,10 +234,10 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
-            const int T = std::min(cap_, n - off);
+        const auto size_at = [&](int off) { return prefillp::next_chunk_size(n - off, cap_, cut_ - (pos0 + off)); };
+        for (int off = 0, T = size_at(0); off < n;) {
             err_.clear();
-            const int next_T = std::min(cap_, n - off - T);
+            const int next_T = size_at(off + T);
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
                        off, hist, tokens ? tokens + off + T : nullptr, next_T)) {
                 sync_streams();   // the layer ticks queued so far still point at this object
@@ -246,6 +250,8 @@ public:
                 ahead_ = EngramReads{};
                 break;
             }
+            off += T;
+            T = next_T;
         }
         return true;
     }
@@ -375,8 +381,8 @@ private:
         std::unique_ptr<PrefillFfn> ffn;
         std::vector<void*> allocs;
         bool batch_open = false;   // this card's ops hold this read's batched attention
-        float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
-              *sh = nullptr, *sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
+        float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr,
+              *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
               *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
         int32_t* ids = nullptr;
         uint8_t* q8 = nullptr;
@@ -637,20 +643,27 @@ private:
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
-                const float* nx = cd.normed + (size_t) r1 * n;
+                float* const nx = cd.normed + (size_t) r1 * n;
+                // hc_post saved the active residual in x2. The routed rows can occupy its old x
+                // region until their weighted sum completes. The skipped prefix stays intact.
+                float* const expert_rows = cd.x + (size_t) r1 * kHcMult * n;
+                // The MMQ path finishes reading nx on all lanes before writing its weighted sum.
+                // The fallback still needs nx for its subsequent shared expert.
+                float* const moe = cd.ffn ? nx : expert_rows;
+                float* const shared = cd.cur;
                 router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 if (cd.ffn) {
                     cd.ffn->prepare_routed(il, Tf, cd.ids, st);
-                    if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
-                    if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+                    if (!cd.ffn->shared(il, Tf, nx, shared, st, err)) return fail(err);
+                    if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, moe, expert_rows, st, err)) return fail(err);
                 } else {
-                    if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
-                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                    if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, moe, (int) n, st, err)) return fail(err);
+                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, shared, (int) n, st, err)) return fail(err);
                 }
-                dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
-                dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
-                add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
-                hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                dump_rows("ffn_moe_out", il, pos0 + r1, Tf, moe, n, card);
+                dump_rows("ffn_shexp", il, pos0 + r1, Tf, shared, n, card);
+                add(moe, shared, shared, (int) (Tf * n), st);
+                hc_post(shared, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
                 dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
             }

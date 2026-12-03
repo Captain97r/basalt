@@ -34,11 +34,56 @@ int main() {
         // forward through the part, and a new sequence, need nothing behind them
         CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
     }
+    {
+        constexpr int cap = 15360;
+        const auto shape = [&](int n, int prefix) {
+            std::vector<int> chunks;
+            for (int off = 0; off < n;) {
+                const int t = next_chunk_size(n - off, cap, prefix - off);
+                CHECK(t > 0 && t <= cap);
+                if (t <= 0 || t > cap) break;
+                chunks.push_back(t);
+                off += t;
+            }
+            return chunks;
+        };
+        CHECK((shape(32767, 30099) == std::vector<int>{cap, 14592, 2815}));
+        const auto long_read = shape(199999, 197331);
+        CHECK(long_read.size() == 14 && std::count(long_read.begin(), long_read.end(), cap) == 12);
+        CHECK(long_read.size() == 14 && long_read[12] == 12800 && long_read[13] == 2879);
+        CHECK((shape(32767, 0) == std::vector<int>{cap, cap, 2047}));       // all rows run in full
+        CHECK((shape(32767, 50000) == std::vector<int>{cap, cap, 2047}));   // partial request wholly before its cut
+        CHECK((shape(32767, cap) == std::vector<int>{cap, cap, 2047}));     // full-depth suffix needs two chunks
+        CHECK(next_chunk_size(cap + 301, cap, 301) == 301);                 // at the exact fit, rounding would overflow
+        CHECK(next_chunk_size(cap + 301, cap, cap) == cap);                 // cut already at the boundary
+        CHECK(next_chunk_size(0, cap, 500) == 0);                           // terminal Engram lookahead
+    }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
+    // Up to four picks fit in the residual lanes. Each further pick adds an embedding row
+    // and every pick needs its two routing indices.
+    {
+        Dims m = d;
+        m.n_used = 3;
+        const uint64_t p3 = per_token_bytes(m);
+        m.n_used = 4;
+        CHECK(per_token_bytes(m) == p3 + 2 * sizeof(int32_t));
+        m.n_used = 5;
+        CHECK(per_token_bytes(m) == p3 + 4 * sizeof(int32_t) + d.n_embd * sizeof(float));
+    }
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
+    {
+        Dims m = d;
+        m.attn_scratch_bytes = m.attn_fixed_bytes = 416ull << 20;
+        CHECK(shared_attn_bytes(m, 1024) == (40ull << 20));
+        CHECK(shared_attn_bytes(m, 16384) == m.attn_scratch_bytes);
+        CHECK(workspace_bytes(m, 1024) == workspace_bytes(d, 1024) + (376ull << 20));
+        CHECK(workspace_bytes(m, 16384) == workspace_bytes(d, 16384));
+        m.n_used = 4;
+        CHECK(shared_attn_bytes(m, 16384) == 0);
+    }
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
@@ -67,14 +112,16 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 33).chunk == kMinChunk);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
-    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
-    // the staged groups count from the pairs a chunk of this prompt holds
+    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kHomeChunk + 1024);
+    CHECK(plan_chunk(d, chunk_bytes(d, 12288, kLong) + kMargin, kMargin, kLong).chunk == 12288);
+    CHECK(plan_chunk(d, chunk_bytes(d, 12288, kLong) + kMargin - 1, kMargin, kLong).chunk == 11264);
+    // the two ordinary stages can run a long chunk with room for its token-index array
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
-    CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384) + ahead_bytes(d));
-    // a chunk that fits only without its staged groups does not fit
+    CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384) + 16384ull * d.n_used * sizeof(int32_t));
     const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
-    CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
+    CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + pairs_chunk * d.n_used * sizeof(int32_t));
+    CHECK(plan_chunk(d, chunk_bytes(d, 16384, kLong) + kMargin, kMargin, kLong).chunk == 16384);
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it

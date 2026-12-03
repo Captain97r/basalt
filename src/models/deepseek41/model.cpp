@@ -301,6 +301,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
+    d.attn_scratch_bytes = attn_batch_scratch_bytes();
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
 }
