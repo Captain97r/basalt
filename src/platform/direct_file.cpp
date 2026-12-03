@@ -65,7 +65,24 @@ bool valid_workers(int workers, std::string& err) {
     err = "DirectFile: workers must be 0 (default) or 1..256";
     return false;
 }
+
+bool valid_request(uint64_t offset, const void* buffer, uint32_t length, bool require_alignment, std::string& err) {
+    if (!buffer || length == 0) {
+        err = "DirectFile: empty read request";
+        return false;
+    }
+    constexpr uint32_t alignment = DirectFile::alignment();
+    if (require_alignment && (offset % alignment || length % alignment || (uintptr_t) buffer % alignment)) {
+        err = "DirectFile: unaligned request";
+        return false;
+    }
+    return true;
+}
 }  // namespace
+
+bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    return submit(offset, buffer, length, tag, err, /*allow_unaligned_buffered=*/false);
+}
 
 #if defined(_WIN32)
 // ------------------------------------------------------------------------------------------------ Windows
@@ -261,12 +278,10 @@ bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
-bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err,
+                        bool allow_unaligned_buffered) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
-    }
+    if (!valid_request(offset, buffer, length, impl_->no_buffering || !allow_unaligned_buffered, err)) return false;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->queue.push_back(Pending{offset, buffer, length, tag});
@@ -447,12 +462,10 @@ bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
-bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err,
+                        bool allow_unaligned_buffered) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
-    }
+    if (!valid_request(offset, buffer, length, impl_->no_buffering || !allow_unaligned_buffered, err)) return false;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         impl_->queue.push_back(Pending{offset, buffer, length, tag});

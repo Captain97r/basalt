@@ -48,13 +48,16 @@ int main() {
     for (int round = 0; round < 3; ++round) {
         std::vector<std::vector<uint8_t>> dst;
         std::vector<FileReads::Blob> blobs;
-        for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) dst.emplace_back(lens[i], 0);
-        for (size_t i = 0; i < dst.size(); ++i) blobs.push_back({offs[i], lens[i], dst[i].data()});
+        for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) dst.emplace_back(lens[i] + 2, 0x5a);
+        for (size_t i = 0; i < dst.size(); ++i) blobs.push_back({offs[i], lens[i], dst[i].data() + 1});
         reads.start(blobs);
         CHECK(reads.busy());
         CHECK(reads.wait(err));
         CHECK(!reads.busy());
-        for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
+        for (size_t i = 0; i < dst.size(); ++i) {
+            CHECK(dst[i].front() == 0x5a && dst[i].back() == 0x5a);
+            CHECK(std::memcmp(dst[i].data() + 1, data.data() + offs[i], lens[i]) == 0);
+        }
     }
     // a blob past the end of the file fails the batch, and the next batch works again
     std::vector<uint8_t> past(100);

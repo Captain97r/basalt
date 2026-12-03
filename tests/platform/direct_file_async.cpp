@@ -219,6 +219,15 @@ static void test_mapped_elsewhere() {
         }
         Completion extra;
         check(f.wait(&extra, 1, 0) == 0, "extra completion beside a mapping");
+        char edge[8] = {};
+        check(!f.submit(file_bytes - 3, edge + 1, 6, 51, error), "default submission accepted unaligned read");
+        const bool queued = f.submit(file_bytes - 3, edge + 1, 6, 51, error, /*allow_unaligned_buffered=*/true);
+        check(queued == !f.bypasses_cache(), "wrong alignment requirement for the open file");
+        if (queued) {
+            check(f.wait(&extra, 1, 5000) == 1 && extra.tag == 51 && extra.ok && extra.bytes == 3,
+                  "exact buffered read lost its short EOF completion");
+            check(std::memcmp(edge, "\0zzz\0\0\0\0", sizeof edge) == 0, "exact buffered read changed adjacent bytes");
+        }
         f.close();
     }
     check(view->data()[file_bytes - 1] == 'z', "the view changed under the reads");

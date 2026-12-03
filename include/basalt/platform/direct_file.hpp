@@ -33,8 +33,7 @@ public:
     /// buffered reads and `bypasses_cache()` returns false.
     /// `mapped_elsewhere`: the process also maps the file or reads it through the file cache. Windows then reads it
     /// through the file cache too, because NTFS runs the unbuffered reads of a file that has a mapped view or cached
-    /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
-    /// does not change.
+    /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it.
     bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
     void close();
     bool is_open() const;
@@ -45,8 +44,9 @@ public:
     static constexpr uint32_t alignment() { return 4096; }
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
-    /// always produces exactly one completion.
+    /// always produces exactly one completion. A caller may allow exact, unaligned ranges on a buffered handle.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+    bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err, bool allow_unaligned_buffered);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.
