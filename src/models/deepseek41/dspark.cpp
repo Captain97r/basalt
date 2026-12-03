@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 
@@ -98,6 +99,15 @@ struct DsparkDrafter::Impl {
     int64_t staged_pos0 = -1;
     bool staging_used = false;   // ev_staged has been recorded
     std::vector<void*> allocs;
+    struct RoutedMatrix {
+        W* weight;
+        size_t allocation;   // entry in allocs that owns its current backing
+        size_t expert_bytes;
+        std::vector<uint64_t> offsets;   // absolute offsets in the pack, in compacted expert order
+    };
+    std::vector<RoutedMatrix> routed;
+    uint64_t routed_bytes = 0;
+    bool lent = false;
     std::vector<int> target_layers;
     int32_t mask_id = 0;
     Stage stage[kStages];
@@ -276,13 +286,25 @@ struct DsparkDrafter::Impl {
         };
         // a stage's kept experts, and their router rows and biases, in ascending order
         const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
+        const bool may_lend = main.sessions() == 1 && main.cards() == 1 && device == main.card_device(0);
         auto experts_of = [&](const std::string& n, W& w, const std::vector<int>& k) {
             const TensorInfo* t = find(n);
             if (!t) return false;
             w.type = (int) t->type;
             const size_t one = bytes_of(*t) / kExperts;
             if (k.empty() || !alloc(&w.p, one * k.size() + kMxfp4Pad)) return false;
-            for (size_t i = 0; i < k.size(); ++i) queue(t->offset + (uint64_t) k[i] * one, one, (uint8_t*) w.p + i * one);
+            RoutedMatrix* matrix = nullptr;
+            if (may_lend) {
+                routed_bytes += one * k.size() + kMxfp4Pad;
+                routed.push_back({&w, allocs.size() - 1, one, {}});
+                matrix = &routed.back();
+                matrix->offsets.reserve(k.size());
+            }
+            for (size_t i = 0; i < k.size(); ++i) {
+                const uint64_t off = t->offset + (uint64_t) k[i] * one;
+                queue(off, one, (uint8_t*) w.p + i * one);
+                if (matrix) matrix->offsets.push_back(section.offset + g->data_start() + off);
+            }
             return true;
         };
         auto rows_of = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>& k) {
@@ -659,6 +681,88 @@ void DsparkDrafter::forget_from(int w, int64_t pos) {
 
 void DsparkDrafter::reset(int w) { std::fill(p_->ring_pos[(size_t) w].begin(), p_->ring_pos[(size_t) w].end(), -1); }
 
+bool DsparkDrafter::experts_lent() const { return p_->lent; }
+uint64_t DsparkDrafter::lendable_bytes() const { return p_->routed_bytes; }
+
+bool DsparkDrafter::lend_experts(std::string& err) {
+    Impl& d = *p_;
+    if (d.routed.empty() || d.lent) return true;
+    core::OnDevice here(d.device);
+    cudaError_t status = cudaStreamSynchronize(d.stage_st);
+    if (status == cudaSuccess) status = cudaStreamSynchronize(d.st);
+    // The head graphs use only the results of the body. The body graph captures the matrix addresses.
+    if (status == cudaSuccess && d.g_body) {
+        status = cudaGraphExecDestroy(d.g_body);
+        if (status == cudaSuccess) d.g_body = nullptr;
+    }
+    if (status == cudaSuccess) {
+        d.lent = true;
+        for (const auto& m : d.routed) {
+            status = cudaFree(m.weight->p);
+            if (status != cudaSuccess) break;
+            d.allocs[m.allocation] = m.weight->p = nullptr;
+        }
+        if (status == cudaSuccess) {
+            basalt::log::info("basalt deepseek41", "drafter lends %.2f GiB of routed experts to prefill", (double) d.routed_bytes / (1ull << 30));
+            return true;
+        }
+    }
+    err = std::string("dspark: could not lend routed experts: ") + cudaGetErrorString(status);
+    return false;
+}
+
+bool DsparkDrafter::restore_experts(std::string& err) {
+    Impl& d = *p_;
+    if (!d.lent) return true;
+    core::OnDevice here(d.device);
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        core::LoadPlan plan;
+        const int file = plan.file_fd(d.main.experts_fd());   // the pack descriptor stays open with the model
+        using Buffer = std::unique_ptr<void, decltype(&cudaFree)>;
+        std::vector<Buffer> pending;
+        pending.reserve(d.routed.size());
+        for (const auto& m : d.routed) {
+            pending.emplace_back(nullptr, &cudaFree);
+            if (m.weight->p) continue;   // a partial lend left this one resident
+            const size_t bytes = m.expert_bytes * m.offsets.size();
+            void* ptr = nullptr;
+            cudaError_t status = cudaMalloc(&ptr, bytes + kMxfp4Pad);
+            if (status == cudaSuccess) {
+                pending.back().reset(ptr);
+                status = cudaMemset((uint8_t*) ptr + bytes, 0, kMxfp4Pad);
+            }
+            if (status != cudaSuccess) {
+                err = std::string("dspark: could not restore routed experts: ") + cudaGetErrorString(status);
+                return false;
+            }
+            for (size_t i = 0; i < m.offsets.size(); ++i) {
+                core::LoadItem item;
+                item.file = file;
+                item.off = m.offsets[i];
+                item.bytes = m.expert_bytes;
+                item.dev = (uint8_t*) ptr + i * m.expert_bytes;
+                item.device = d.device;
+                item.count = 0;
+                plan.add(item);
+            }
+        }
+        core::Loader loader;
+        if (!loader.run(plan, err)) return false;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            const auto& m = d.routed[i];
+            if (pending[i]) d.allocs[m.allocation] = m.weight->p = pending[i].release();
+        }
+    } catch (const std::exception& e) {
+        err = std::string("dspark: could not restore routed experts: ") + e.what();
+        return false;
+    }
+    d.lent = false;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    basalt::log::info("basalt deepseek41", "drafter restored its routed experts in %.1f ms", ms);
+    return true;
+}
+
 bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* features, std::string& err) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
@@ -739,6 +843,10 @@ void DsparkDrafter::after_staging(void* stream) {
 bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, std::string& err) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
+    if (d.lent) {
+        err = "dspark: routed experts are still lent to prefill";
+        return false;
+    }
     if (w < 0 || (size_t) w >= d.ring_pos.size()) {
         err = "dspark draft: window out of range";
         return false;

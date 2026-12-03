@@ -145,6 +145,7 @@ public:
                 print_share_locked(s);
             }
         print_weights_locked();
+        w.announced = false;   // later runtime reloads are outside the completed start
     }
     /// Reports the session state allocated on a device (not part of the weights).
     /// `kind` is "" (the solo session), "slot" or "draft".  `max_bytes` 0: the state is fully backed.

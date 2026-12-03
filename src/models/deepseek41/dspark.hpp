@@ -57,6 +57,13 @@ public:
     uint64_t device_bytes() const;   ///< what it took on its card
     const std::string& kept() const;   ///< how many experts each stage kept, and why all when that was not asked
 
+    /// A solo prompt only needs the drafter's feature projection and window rings. Its routed matrices may be
+    /// released while it reads, then loaded from the same pack ranges before the next draft.
+    bool lend_experts(std::string& err);
+    bool restore_experts(std::string& err);
+    bool experts_lent() const;
+    uint64_t lendable_bytes() const;
+
     /// Window `w`'s latents of positions pos0.. from `n_rows` rows of target features (host, feature_floats() each).
     bool inject(int w, int64_t pos0, int n_rows, const float* features, std::string& err);
     /// The latents of a verify window's `n_rows` rows (at most 8, positions pos0..) made from their target features

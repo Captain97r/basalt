@@ -135,6 +135,20 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
     return f;
 }
 
+/// The workspace is sized for the unread suffix. Count passes only within the contiguous text actually supplied:
+/// additional checkpoints and images may partition the rest into arbitrarily small pieces.
+inline bool lending_reduces_passes(const Dims& d, uint64_t free_bytes, uint64_t margin, uint64_t loan,
+                                   int unread, int part) {
+    if (!loan || part < 1 || part > unread) return false;
+    const int resident = plan_chunk(d, free_bytes, margin, unread).chunk;
+    if (resident == kMaxChunk || resident >= part) return false;
+    const int lent = plan_chunk(d, free_bytes + loan, margin, unread).chunk;
+    if (lent <= resident) return false;
+    if (!resident) return true;   // the loan makes the smallest workspace possible
+    // next_chunk_size only moves a boundary when the entire remainder fits in one more chunk.
+    return (part - 1) / lent < (part - 1) / resident;
+}
+
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the
 /// rest back would free little, else `kKeepPositions`.
 inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {

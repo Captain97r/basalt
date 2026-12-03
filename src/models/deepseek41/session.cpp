@@ -3,6 +3,7 @@
 // Per layer: Engram (on its layers), hyper-connection mixes and collapse, attention, expansion, the FFN's mixes and
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
@@ -320,6 +321,7 @@ public:
         const int cap = std::min(max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
         std::string err;
+        if (drafter_->experts_lent() && !close_prompt_path(err)) return {model::Status::Error, err};
         if (!flush_features(pos, err) || !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err))
             return {model::Status::Error, err};
         const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
@@ -364,6 +366,10 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        if (drafter_ && drafter_->experts_lent()) {
+            std::string err;
+            if (!close_prompt_path(err)) return {model::Status::Error, err};
+        }
         // the lossy routing flags apply to decode windows only: prompts route as the model does (each card's own tier
         // carries its layers' held tables)
         struct Lossy {
@@ -409,20 +415,40 @@ public:
         }
         if (!in_prompt_ || r.pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
         in_prompt_ = r.more;
+        const int request_tokens = std::max(r.total_tokens, r.n_tokens);
+        const uint64_t draft_bytes = drafter_ ? drafter_->lendable_bytes() : 0;
+        const bool may_lend = draft_bytes && (!prefill_ || short_prompt_) && r.n_tokens >= kLendTierTokens &&
+                              (!r.more || r.total_tokens > 0);
+        const int64_t part_end = r.pos + r.n_tokens;
+        const int64_t backing_end = may_lend ? std::max(r.pos + request_tokens, part_end + std::max<int64_t>(0, r.rows_after))
+                                             : part_end;
+        if (drafter_ && drafter_->experts_lent() && (!prefill_ || backing_end > draft_backed_to_)) {
+            std::string err;
+            if (!close_prompt_path(err, false)) return {model::Status::Error, err};
+        }
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
-            const int plan_tokens = std::max(r.total_tokens, r.n_tokens);
+            const int plan_tokens = request_tokens;
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
                 if (plan_tokens >= kLendTierTokens) lend_tiers();
-                // the caches take their memory before the prompt workspaces do
-                if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
+                if (!ensure_positions(part_end, err)) return prompt_failed(err);
+                if (may_lend && should_lend_draft(draft_bytes, plan_tokens, batched)) {
+                    // Persistent backing must fit beside the decode weights. Recheck the savings if a later part
+                    // changes the available memory; if it cannot be backed yet, this part can still use resident weights.
+                    std::string ahead_err;
+                    if (backing_end == part_end || (ensure_positions(backing_end, ahead_err) &&
+                                                     should_lend_draft(draft_bytes, plan_tokens, batched))) {
+                        if (!drafter_->lend_experts(err)) return prompt_failed(err);
+                        draft_backed_to_ = backing_end;
+                    }
+                }
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                     // a long context's caches left no room: a short tail (< 16 tokens) takes the decode path, a longer read the tier's memory
                     if (r.n_tokens < kStepTailTokens) {
-                        close_prompt_path();
+                        if (!close_prompt_path(err)) return {model::Status::Error, err};
                         for (int i = 0; i < r.n_tokens; ++i)
                             if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
                         return {};
@@ -438,7 +464,7 @@ public:
                 tap_features();
                 if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err)) return prompt_failed(err);
                 if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
-                if (!r.more) close_prompt_path();
+                if (!r.more && !close_prompt_path(err)) return {model::Status::Error, err};
             }
             return {};
         }
@@ -663,7 +689,9 @@ public:
 
     void end_prompt() override {
         in_prompt_ = false;
-        if (prefill_) close_prompt_path();
+        std::string err;
+        if ((prefill_ || (drafter_ && drafter_->experts_lent())) && !close_prompt_path(err))
+            basalt::log::warn("basalt deepseek41", "could not close prompt path: %s", err.c_str());
     }
 
     model::Result set_logit_bias(const float* bias) override {
@@ -811,7 +839,7 @@ public:
         }
         tap_features();
         if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
-        close_prompt_path(/*reset_prompt=*/false);
+        if (!close_prompt_path(err, /*reset_prompt=*/false)) return {model::Status::Error, err};
         return {};
     }
 
@@ -976,12 +1004,10 @@ private:
     // The prompt path's workspaces and the expert tier share the card. The tier opens first; the workspaces size to
     // the free memory beside it. Once a prompt has run they are released and the tier takes the memory as extra slots,
     // which it gives back before the next prompt allocates them again.
-    // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
-    // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
-    bool make_prefill_fit(int tokens, std::string& err) {
-        const prefillp::Dims d = m_.prompt_dims();
+    bool prompt_budget(uint64_t& free_b, uint64_t& margin, std::string& err) {
         // what every card holds is what the chunk gets: a split sizes to the tighter card
-        uint64_t free_b = ~0ull, total_b = 0;
+        free_b = ~0ull;
+        uint64_t total_b = 0;
         std::string why;
         for (int c = 0; c < nc_; ++c) {
             uint64_t f = 0;
@@ -996,8 +1022,24 @@ private:
         uint64_t floor_b = 0;
         for (int c = 0; c < nc_; ++c)
             if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
+        margin = std::max(short_prompt_ ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
+        return true;
+    }
+
+    bool should_lend_draft(uint64_t loan, int unread, int part) {
+        if (core::exp_flag("dspark-lend") > 0) return true;
+        uint64_t free_b, margin;
+        std::string e;
+        return prompt_budget(free_b, margin, e) &&
+               prefillp::lending_reduces_passes(m_.prompt_dims(), free_b, margin, loan, unread, part);
+    }
+
+    // The estimate picks the first size to try. Check the actual free memory after the allocation, including after a loan.
+    bool make_prefill_fit(int tokens, std::string& err) {
+        const prefillp::Dims d = m_.prompt_dims();
+        uint64_t free_b, margin, total_b;
+        if (!prompt_budget(free_b, margin, err)) return false;
         const bool beside = short_prompt_;
-        const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
         // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
         // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
         // reads it without lending the VRAM expert tier
@@ -1043,6 +1085,8 @@ private:
         }
     }
     bool ensure_positions(int64_t positions, std::string& err) {
+        // A restored turn or an embedding can exceed the end a text request announced.
+        if (drafter_ && drafter_->experts_lent() && positions > draft_backed_to_ && !close_prompt_path(err, false)) return false;
         for (int c = 0; c < nc_; ++c)
             if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
         return true;
@@ -1052,17 +1096,9 @@ private:
     // nothing for it; the request fails with `err` and the next one starts clean.
     model::Result prompt_failed(const std::string& err) {
         in_prompt_ = false;
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-        prefill_.reset();
         short_prompt_ = false;
         std::string e;
-        for (int c = 0; c < nc_; ++c) {
-            core::OnDevice here(cs_[(size_t) c].dev);
-            core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
-            if (!t) continue;
-            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-            t->grow();
-        }
+        if (!return_prompt_memory(e)) return {model::Status::Error, err + "; " + e};
         return {model::Status::Error, err};
     }
 
@@ -1101,14 +1137,20 @@ private:
         short_prompt_ = false;
     }
     // A short read's workspaces stay for the next one: the tier planned for them.
-    void close_prompt_path(bool reset_prompt = true) {
+    bool close_prompt_path(std::string& err, bool reset_prompt = true) {
         if (reset_prompt) in_prompt_ = false;
         std::string e;
-        core::ExpertTier* t = ops_->expert_tier(e);
-        if (!t) return;
-        if (short_prompt_) return;
+        if ((!ops_->expert_tier(e) || short_prompt_) && !(drafter_ && drafter_->experts_lent())) return true;
+        return return_prompt_memory(err);
+    }
+
+    bool return_prompt_memory(std::string& err) {
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
+        // Give the drafter its backing before decode replicas can take the released workspace.
+        if (drafter_ && !drafter_->restore_experts(err)) return false;
+        draft_backed_to_ = 0;
+        std::string e;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
@@ -1116,6 +1158,7 @@ private:
             if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             tc->grow();
         }
+        return true;
     }
 
     // A chunk hands the drafter the target features of its last rows: the window a draft after it attends. Each card
@@ -2200,6 +2243,7 @@ private:
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off
     std::shared_ptr<DsparkDrafter> drafter_;
+    int64_t draft_backed_to_ = 0;   // positions already backed with the routed drafter resident, valid during this loan
     int dwin_ = 0;               // this session's window in the drafter
     DsparkDraft held_;           // the drafts of a draft_batch, which draft_end returns
     bool holding_ = false;

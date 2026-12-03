@@ -111,6 +111,12 @@ drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 6
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)
 ```
 
+For a single session with the target layers and drafter on the same GPU, Basalt can lend the drafter's routed expert
+weights to prompt processing. It backs the requested cache positions first, then checks whether the extra memory would
+reduce the number of passes over the current unread text segment. A checkpoint or image can divide a prompt into several
+segments. A first segment that fits in one pass keeps the weights resident for that workspace. When Basalt lends the
+weights, it reads the same expert rows back from the pack before drafting.
+
 ### What it costs
 
 Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`:

@@ -24,6 +24,7 @@ int main() {
         LoadProgress::placed(total / 2, 0);
         LoadProgress::placed(total - total / 2, 0);
         LoadProgress::complete();
+        LoadProgress::placed(7);                 // a runtime restore after this start is outside its bar
     }
     std::fflush(stderr);
     const std::string after = path + ".after";

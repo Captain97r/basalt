@@ -114,6 +114,21 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kHomeChunk + 1024);
     CHECK(plan_chunk(d, chunk_bytes(d, 12288, kLong) + kMargin, kMargin, kLong).chunk == 12288);
+    {
+        const uint64_t w8 = chunk_bytes(d, 8192, kLong) + kMargin;
+        const uint64_t w12 = chunk_bytes(d, 12288, kLong) + kMargin;
+        const uint64_t w16 = chunk_bytes(d, 16384, kLong) + kMargin;
+        CHECK(lending_reduces_passes(d, w8, kMargin, w16 - w8, 32768, 32768));   // four passes become two
+        CHECK(!lending_reduces_passes(d, w8, kMargin, 1, 32768, 32768));           // unchanged cap
+        CHECK(!lending_reduces_passes(d, w16, kMargin, w16, 200000, 200000));      // maximum chunk already fits
+        CHECK(!lending_reduces_passes(d, w12, kMargin, w16 - w12, 21000, 21000));  // larger cap, still two passes
+        CHECK(!lending_reduces_passes(d, w8, kMargin, w16 - w8, 4800, 4800));      // unread suffix fits
+        CHECK(!lending_reduces_passes(d, w8, kMargin, w16 - w8, 16384, 8192));     // a checkpoint forces two reads
+        CHECK(!lending_reduces_passes(d, w8, kMargin, w16 - w8, 24576, 8192));     // future text could be two more 8K segments
+        CHECK(lending_reduces_passes(d, w8, kMargin, w16 - w8, 24576, 16384));     // this part saves one pass
+        CHECK(lending_reduces_passes(d, 0, kMargin, w8, 8192, 8192));              // only the lent workspace fits
+        CHECK(!lending_reduces_passes(d, 0, kMargin, 1, 8192, 8192));               // neither fits
+    }
     CHECK(plan_chunk(d, chunk_bytes(d, 12288, kLong) + kMargin - 1, kMargin, kLong).chunk == 11264);
     // the two ordinary stages can run a long chunk with room for its token-index array
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
